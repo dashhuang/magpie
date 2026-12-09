@@ -198,8 +198,8 @@ func (s *Server) relayAsSent(w http.ResponseWriter, r *http.Request, p provider.
 	sniff := newSniffer(proto, res.Header.Get("Content-Type"))
 	defer func() { u.add(sniff.usage()) }()
 	// a message_start that counts no prompt tells the request's estimate
-	// (start_usage.go)
-	fill := startFillFor(proto, sse, body)
+	// for Grok Build alone (start_usage.go)
+	fill := startFillFor(r, proto, sse, body)
 	buf := make([]byte, 32<<10)
 	var rerr error
 	for {

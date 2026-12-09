@@ -3,7 +3,9 @@ package gateway
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -23,31 +25,58 @@ import (
 // chunk (every plugin that answers in Chat, Devin's among them), a
 // Responses stream's response.completed, a relay or plugin whose own
 // message_start is zero. Holding message_start until then would hold the
-// whole reply, so such a message_start tells magpie's estimate of the
-// request it answers instead (estimateWithImages: its text at four
-// characters a token, an image at imageTokens), all of it as
-// input_tokens, as no cache was counted yet: the prompt's size, which is
-// what a meter reads, near enough. message_delta still tells the
-// upstream's own count, the cache apart, and nothing is booked from the
-// estimate (the ledger reads the upstream's events and bytes, never what
-// the client is told).
+// whole reply, so for Grok Build (wantsStartEstimate) such a
+// message_start tells magpie's estimate of the request it answers instead
+// (estimateWithImages: its text at four characters a token, an image at
+// imageTokens), all of it as input_tokens, as no cache was counted yet:
+// the prompt's size, which is what a meter reads, near enough.
+// message_delta still tells the upstream's own count, the cache apart,
+// and nothing is booked from the estimate (the ledger reads the
+// upstream's events and bytes, never what the client is told).
 //
-// A client that reads both takes message_delta's: Claude Code keeps, of
-// each input field, message_delta's value when it is above zero and
-// message_start's otherwise; the SDKs' MessageStream and magpie's own
-// gatherMessages replace each field message_delta names. So the estimate
-// is never added to the count, only stands in until it comes. What is
-// left: a reply whose final input_tokens is 0 (the whole prompt read
-// from the cache) keeps the estimate as input in Claude Code's sum, and
-// an upstream that counts nothing at all leaves the estimate as the only
-// number a client sees.
+// Other Messages clients must not receive this synthetic estimate:
+//   - Claude Code keeps message_start's input_tokens whenever
+//     message_delta reports 0 (100% cached / same-generation turns) or
+//     omits input_tokens, and emits message_start's usage verbatim on
+//     stream-json assistant events (#9429).
+//   - Clients that merge message_start and message_delta via max() (such
+//     as Cindy Desktop) keep the full-prompt estimate alongside
+//     message_delta's cache_read_input_tokens, nearly doubling reported
+//     prompt usage on cached turns (#9530).
+//   - A chained Remote magpie must relay clean upstream counts so the
+//     calling magpie's sniffer never records an estimate; the calling
+//     magpie fills message_start itself if its own client is Grok Build.
 //
 // An upstream's message_start that named a prompt, however small, is
 // left as it said: whether its count leaves the cache out for later or
 // the prompt really is that size, only the upstream knows.
 
+// wantsStartEstimate reports whether r comes from Grok Build (or its
+// forks and front ends), which reads the prompt's size from message_start
+// alone and ignores message_delta's input counts.
+func wantsStartEstimate(r *http.Request) bool {
+	if r == nil || magpieAsks(r) {
+		return false
+	}
+	a := strings.ToLower(agentOf(r))
+	if a == "magpie" || strings.HasPrefix(a, "magpie-") {
+		return false
+	}
+	switch a {
+	case "grok", "grok-build", "grok-cli", "grok-shell", "grok-pager", "xai-grok-build",
+		"kigi", "kigi-cli", "grok-app", "grokapp":
+		return true
+	}
+	// A Grok Build client on a plain key whose User-Agent is not mapped
+	// above (such as its Cursor-CLI agent host on a plain LAN key) still
+	// sends its session or conversation header.
+	return strings.TrimSpace(r.Header.Get(grokSessionHeader)) != "" ||
+		strings.TrimSpace(r.Header.Get("x-grok-conv-id")) != ""
+}
+
 // startUsage is the usage message_start tells: u, the upstream's count by
-// then, or, when it counted no prompt yet, req's estimate as its input.
+// then, or, when it counted no prompt yet and req is set (Grok Build),
+// req's estimate as its input.
 func startUsage(u Usage, req *Request) aUsage {
 	out := u.anthropic()
 	out.ServerToolUse, out.Deferred = nil, nil
@@ -70,9 +99,10 @@ type startFill struct {
 }
 
 // startFillFor is the startFill for a reply to a Messages request,
-// body, relayed as it came; nil for any other.
-func startFillFor(proto provider.Protocol, sse bool, body []byte) *startFill {
-	if proto != provider.Anthropic || !sse {
+// body, relayed as it came for a client that wants a synthetic
+// message_start prompt estimate (wantsStartEstimate); nil for any other.
+func startFillFor(r *http.Request, proto provider.Protocol, sse bool, body []byte) *startFill {
+	if proto != provider.Anthropic || !sse || !wantsStartEstimate(r) {
 		return nil
 	}
 	return &startFill{estimate: func() int {

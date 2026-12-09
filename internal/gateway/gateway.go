@@ -10123,8 +10123,9 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 	holdTail := false
 	var heldBody []byte
 	// a message_start that counts no prompt tells the request's estimate
-	// (start_usage.go): Grok Build reads the prompt from it alone
-	fill := startFillFor(proto, sse && gather == nil, body)
+	// for Grok Build alone (start_usage.go), which reads the prompt from
+	// it and ignores message_delta's input counts
+	fill := startFillFor(r, proto, sse && gather == nil, body)
 	write := func(b []byte) (int, error) {
 		if wholeHold {
 			if len(heldBody)+len(b) <= 8<<20 {
@@ -13035,7 +13036,23 @@ func relayEvents(events <-chan Event, sw *sseWriter, enc streamEncoder, see func
 }
 
 func encoder(proto provider.Protocol, w *sseWriter, r *Request, usage ...*Usage) streamEncoder {
+	return wrapEncoder(makeEncoder(proto, w, r), r, usage...)
+}
+
+// clientEncoder is encoder for a live client HTTP request: an Anthropic
+// Messages stream for Grok Build (wantsStartEstimate) gets the request
+// attached so message_start can report its prompt estimate when the
+// upstream counted none yet (start_usage.go). Every other client leaves
+// message_start unestimated.
+func clientEncoder(hr *http.Request, proto provider.Protocol, w *sseWriter, r *Request, usage ...*Usage) streamEncoder {
 	enc := makeEncoder(proto, w, r)
+	if a, ok := enc.(*anthropicEncoder); ok && wantsStartEstimate(hr) {
+		a.req = r
+	}
+	return wrapEncoder(enc, r, usage...)
+}
+
+func wrapEncoder(enc streamEncoder, r *Request, usage ...*Usage) streamEncoder {
 	if len(usage) > 0 && usage[0] != nil {
 		enc = &usageEncoder{streamEncoder: enc, usage: usage[0]}
 	}
@@ -13072,7 +13089,7 @@ func makeEncoder(proto provider.Protocol, w *sseWriter, r *Request) streamEncode
 	case provider.Gemini:
 		return &geminiEncoder{w: w, model: model}
 	}
-	return &anthropicEncoder{w: w, model: model, req: r}
+	return &anthropicEncoder{w: w, model: model}
 }
 
 func render(proto provider.Protocol, res Result, r *Request) []byte {

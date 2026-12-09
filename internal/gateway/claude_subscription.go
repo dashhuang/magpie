@@ -9436,7 +9436,7 @@ func relayFailing(w http.ResponseWriter, r *http.Request, from provider.Protocol
 			begin()
 		}
 		sw := newSSEWriter(w)
-		enc := encoder(from, sw, req, usage)
+		enc := clientEncoder(r, from, sw, req, usage)
 		var failed, said, stop string
 		see := func(ev Event) {
 			switch ev.Kind {

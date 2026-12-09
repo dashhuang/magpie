@@ -2338,8 +2338,9 @@ type anthropicEncoder struct {
 	// the open text block is such a line's
 	cite  citer
 	cited bool
-	// req is the client's request, whose estimated prompt message_start
-	// tells when the upstream counted none by then (startUsage)
+	// req is the client's request, set only for clients that want a
+	// synthetic message_start prompt estimate when the upstream counted
+	// none by then (wantsStartEstimate, startUsage)
 	req *Request
 }
 

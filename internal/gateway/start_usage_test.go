@@ -167,16 +167,25 @@ func wantBooked(t *testing.T, in, read, write, out int) {
 	}
 }
 
-// An upstream that counts the prompt only at its reply's end: the
-// Messages client's message_start tells magpie's estimate of the request
-// as the prompt, message_delta the upstream's own count, and the ledger
-// books the upstream's count alone.
+// grokBuildHeaders are the headers a Magpie-wired Grok Build client sends.
+func grokBuildHeaders() map[string]string {
+	return map[string]string{
+		"x-api-key":  TokenFor("grok"),
+		"User-Agent": "xai-grok-build/2.0.14",
+	}
+}
+
+// An upstream that counts the prompt only at its reply's end: Grok Build's
+// message_start tells magpie's estimate of the request as the prompt,
+// message_delta the upstream's own count, and the ledger books the
+// upstream's count alone.
 func TestMessageStartTellsEstimateWhenUncounted(t *testing.T) {
 	request, est := grokRequest(t)
 	for _, c := range []struct {
 		name  string
 		proto provider.Protocol
 		reply string
+		head  map[string]string
 		// what message_delta tells and the ledger books
 		in, read, write int
 	}{
@@ -185,6 +194,21 @@ func TestMessageStartTellsEstimateWhenUncounted(t *testing.T) {
 			// usage on the last (uk.jent's devin/gpt-6-2-sol)
 			name:  "chat",
 			proto: provider.Chat,
+			head:  grokBuildHeaders(),
+			reply: `data: {"id":"c1","model":"m1","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"}}]}` + "\n\n" +
+				`data: {"id":"c1","model":"m1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n" +
+				`data: {"id":"c1","model":"m1","choices":[],"usage":{"prompt_tokens":42037,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":40000,"cache_write_tokens":2000}}}` + "\n\n" +
+				"data: [DONE]\n\n",
+			in: grokIn, read: grokRead, write: grokWrite,
+		},
+		{
+			// Grok Build 2.0's Cursor-CLI agent host wired with magpie's grok key
+			name:  "chat via grok agent host",
+			proto: provider.Chat,
+			head: map[string]string{
+				"x-api-key":  TokenFor("grok"),
+				"User-Agent": "Cursor-CLI/unknown",
+			},
 			reply: `data: {"id":"c1","model":"m1","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"}}]}` + "\n\n" +
 				`data: {"id":"c1","model":"m1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n" +
 				`data: {"id":"c1","model":"m1","choices":[],"usage":{"prompt_tokens":42037,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":40000,"cache_write_tokens":2000}}}` + "\n\n" +
@@ -196,6 +220,7 @@ func TestMessageStartTellsEstimateWhenUncounted(t *testing.T) {
 			// cache write
 			name:  "responses",
 			proto: provider.Responses,
+			head:  grokBuildHeaders(),
 			reply: "event: response.created\n" + `data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress","model":"m1","output":[]}}` + "\n\n" +
 				"event: response.output_text.delta\n" + `data: {"type":"response.output_text.delta","item_id":"m","output_index":0,"content_index":0,"delta":"ok"}` + "\n\n" +
 				"event: response.completed\n" + `data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","model":"m1","output":[{"type":"message","id":"m","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":42037,"input_tokens_details":{"cached_tokens":40000},"output_tokens":7}}}` + "\n\n",
@@ -207,6 +232,7 @@ func TestMessageStartTellsEstimateWhenUncounted(t *testing.T) {
 			// answers its Claude models
 			name:  "messages relayed",
 			proto: provider.Anthropic,
+			head:  grokBuildHeaders(),
 			reply: "event: message_start\n" + `data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"m1","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}}` + "\n\n" +
 				"event: content_block_start\n" + `data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
 				"event: content_block_delta\n" + `data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}` + "\n\n" +
@@ -218,7 +244,7 @@ func TestMessageStartTellsEstimateWhenUncounted(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			setup(t, c.proto, &fake{reply: c.reply})
-			code, body := post(t, "/v1/messages", request)
+			code, body := postWith(t, "/v1/messages", request, c.head)
 			if code != 200 {
 				t.Fatalf("status %d: %s", code, body)
 			}
@@ -234,8 +260,9 @@ func TestMessageStartTellsEstimateWhenUncounted(t *testing.T) {
 }
 
 // An upstream's message_start that counts the prompt is told as it
-// counted, never the estimate: all three of Anthropic's, and one that
-// names its input alone (the cache said later or not at all).
+// counted even for Grok Build, never the estimate: all three of
+// Anthropic's, and one that names its input alone (the cache said later
+// or not at all).
 func TestMessageStartKeepsUpstreamCount(t *testing.T) {
 	request, _ := grokRequest(t)
 	stream := func(start string) string {
@@ -255,7 +282,7 @@ func TestMessageStartKeepsUpstreamCount(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			setup(t, provider.Anthropic, &fake{reply: stream(c.start)})
-			code, body := post(t, "/v1/messages", request)
+			code, body := postWith(t, "/v1/messages", request, grokBuildHeaders())
 			if code != 200 {
 				t.Fatalf("status %d: %s", code, body)
 			}
@@ -279,13 +306,14 @@ func nilOr(n int) any {
 }
 
 // A message_start that counted the prompt in the first chunk of a Chat
-// stream (#1887) is told as counted: the estimate is only for none.
+// stream (#1887) is told as counted even for Grok Build: the estimate is
+// only for none.
 func TestMessageStartChatFirstChunkCountStands(t *testing.T) {
 	request, _ := grokRequest(t)
 	setup(t, provider.Chat, &fake{reply: `data: {"id":"c1","model":"m1","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":42037,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":40000,"cache_write_tokens":2000}}}` + "\n\n" +
 		`data: {"id":"c1","model":"m1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":42037,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":40000,"cache_write_tokens":2000}}}` + "\n\n" +
 		"data: [DONE]\n\n"})
-	code, body := post(t, "/v1/messages", request)
+	code, body := postWith(t, "/v1/messages", request, grokBuildHeaders())
 	if code != 200 {
 		t.Fatalf("status %d: %s", code, body)
 	}
@@ -321,9 +349,9 @@ func TestStartFillSplitAnywhere(t *testing.T) {
 }
 
 // A plugin that wants the agent's request as sent (relayAsSent) and
-// answers in Messages with a message_start that counts nothing: the
-// agent's message_start tells the estimate, message_delta and the ledger
-// the plugin's count.
+// answers in Messages with a message_start that counts nothing: Grok
+// Build's message_start tells the estimate, Claude Code's stays zero,
+// and message_delta and the ledger report the plugin's count.
 func TestMessageStartTellsEstimateAsSent(t *testing.T) {
 	request, _ := grokRequest(t)
 	stream := sse(
@@ -341,21 +369,230 @@ func TestMessageStartTellsEstimateAsSent(t *testing.T) {
 		t.Fatal(err)
 	}
 	est, _ := estimateWithImages(req)
-	rec, s := askAsClaudeCodeOn(t, New(), body)
-	if rec.Code != 200 || len(seen()) != 1 {
-		t.Fatalf("%d, vendor asked %d times: %s", rec.Code, len(seen()), rec.Body)
+	for _, c := range []struct {
+		name      string
+		wantStart int
+		send      func(*Server) *httptest.ResponseRecorder
+	}{
+		{
+			name:      "grok build",
+			wantStart: est,
+			send: func(s *Server) *httptest.ResponseRecorder {
+				rec := httptest.NewRecorder()
+				r := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body))
+				for k, v := range grokBuildHeaders() {
+					r.Header.Set(k, v)
+				}
+				r.Header.Set("Content-Type", "application/json")
+				s.Handler().ServeHTTP(rec, r)
+				return rec
+			},
+		},
+		{
+			name:      "claude code",
+			wantStart: 0,
+			send: func(s *Server) *httptest.ResponseRecorder {
+				rec, _ := askAsClaudeCodeOn(t, s, body)
+				return rec
+			},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			before := len(seen())
+			s := New()
+			rec := c.send(s)
+			if rec.Code != 200 || len(seen()) != before+1 {
+				t.Fatalf("%d, vendor asked %d times: %s", rec.Code, len(seen())-before, rec.Body)
+			}
+			start, end := startAndEnd(t, rec.Body.String())
+			if c.wantStart == 0 {
+				if start["input_tokens"] != float64(0) {
+					t.Errorf("message_start usage = %v, want input_tokens 0", start)
+				}
+			} else {
+				wantCounts(t, "message_start", start, c.wantStart, 0, 0, 0)
+			}
+			wantCounts(t, "message_delta", end, grokIn, grokRead, grokWrite, grokOut)
+			if !strings.Contains(rec.Body.String(), `"text_delta","text":"ok"`) {
+				t.Errorf("the reply's text is gone: %s", rec.Body)
+			}
+			calls := s.Recent()
+			if len(calls) == 0 {
+				t.Fatal("no call recorded")
+			}
+			if u := calls[0].Usage; u.Input != grokIn || u.CacheRead != grokRead || u.CacheWrite != grokWrite || u.Output != grokOut {
+				t.Errorf("booked %+v, want the plugin's 37 / 40000 / 2000 / 7", u)
+			}
+		})
 	}
-	start, end := startAndEnd(t, rec.Body.String())
-	wantCounts(t, "message_start", start, est, 0, 0, 0)
-	wantCounts(t, "message_delta", end, grokIn, grokRead, grokWrite, grokOut)
-	if !strings.Contains(rec.Body.String(), `"text_delta","text":"ok"`) {
-		t.Errorf("the reply's text is gone: %s", rec.Body)
+}
+
+func TestWantsStartEstimate(t *testing.T) {
+	if wantsStartEstimate(nil) {
+		t.Fatal("nil request must not want start estimate")
 	}
-	calls := s.Recent()
-	if len(calls) == 0 {
-		t.Fatal("no call recorded")
+	if startFillFor(nil, provider.Anthropic, true, []byte(`{}`)) != nil {
+		t.Fatal("startFillFor(nil) must be nil")
 	}
-	if u := calls[0].Usage; u.Input != grokIn || u.CacheRead != grokRead || u.CacheWrite != grokWrite || u.Output != grokOut {
-		t.Errorf("booked %+v, want the plugin's 37 / 40000 / 2000 / 7", u)
+	for _, c := range []struct {
+		name string
+		head map[string]string
+		want bool
+	}{
+		{"grok token", map[string]string{"x-api-key": TokenFor("grok")}, true},
+		{"grok agent host token", map[string]string{"x-api-key": TokenFor("grok"), "User-Agent": "Cursor-CLI/unknown"}, true},
+		{"kigi token", map[string]string{"x-api-key": TokenFor("kigi")}, true},
+		{"kigi ua", map[string]string{"User-Agent": "kigi/0.1.0 (darwin; arm64)"}, true},
+		{"grok-app token", map[string]string{"x-api-key": TokenFor("grok-app")}, true},
+		{"xai-grok-build ua", map[string]string{"User-Agent": "xai-grok-build/2.0.14"}, true},
+		{"grok-shell ua", map[string]string{"User-Agent": "grok-shell/1.0"}, true},
+		{"grok-pager ua", map[string]string{"User-Agent": "grok-pager/1.0"}, true},
+		{"grok session header on plain key", map[string]string{"x-api-key": Token, "User-Agent": "Cursor-CLI/unknown", grokSessionHeader: "sess-1"}, true},
+		{"grok conv header on plain key", map[string]string{"x-api-key": Token, "x-grok-conv-id": "conv-1"}, true},
+		{"claude code", map[string]string{"x-api-key": TokenFor("claude"), "User-Agent": "claude-cli/2.1.322"}, false},
+		{"cindy", map[string]string{"x-api-key": TokenFor("cindy"), "User-Agent": "cindy/0.1.169"}, false},
+		{"anthropic sdk", map[string]string{"x-api-key": Token, "User-Agent": "Anthropic/JS 0.50.0"}, false},
+		{"plain request", map[string]string{"x-api-key": Token}, false},
+		{"remote magpie", map[string]string{"x-api-key": Token, "User-Agent": "magpie/0.1.3700"}, false},
+		{"remote magpie forwarding grok session", map[string]string{"x-api-key": Token, "User-Agent": "magpie/0.1.3700", grokSessionHeader: "sess-1", AgentHeader: "grok"}, false},
+		{"magpie internal router", map[string]string{"User-Agent": "magpie-router/1", grokSessionHeader: "sess-1"}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := httptest.NewRequest("POST", "/v1/messages", nil)
+			for k, v := range c.head {
+				r.Header.Set(k, v)
+			}
+			if got := wantsStartEstimate(r); got != c.want {
+				t.Errorf("wantsStartEstimate(%v) = %v, want %v", c.head, got, c.want)
+			}
+			fill := startFillFor(r, provider.Anthropic, true, []byte(`{"messages":[{"role":"user","content":"hi"}]}`))
+			if (fill != nil) != c.want {
+				t.Errorf("startFillFor(%v) non-nil = %v, want %v", c.head, fill != nil, c.want)
+			}
+			rec := httptest.NewRecorder()
+			enc := clientEncoder(r, provider.Anthropic, newSSEWriter(rec), &Request{Model: "m1", System: "hello world"})
+			enc.event(Event{Kind: KText, Text: "ok"})
+			enc.finish()
+			start := usageOfType(t, events(rec.Body.String()), "message_start")
+			gotEst := start["input_tokens"].(float64) > 0
+			if gotEst != c.want {
+				t.Errorf("clientEncoder(%v) message_start input_tokens = %v, want >0: %v", c.head, start["input_tokens"], c.want)
+			}
+		})
+	}
+}
+
+// Non-Grok Messages clients (Claude Code, Anthropic SDKs / plain callers,
+// or another magpie forwarding a request) must not receive a synthetic
+// prompt estimate in message_start: Claude Code keeps message_start's
+// input_tokens whenever message_delta reports 0 or omits it (#9429), and
+// clients that merge via max() double-count every cached turn (#9530).
+func TestMessageStartStaysZeroForNonGrokClients(t *testing.T) {
+	request, _ := grokRequest(t)
+	clients := []struct {
+		name string
+		head map[string]string
+	}{
+		{
+			name: "claude code",
+			head: map[string]string{
+				"x-api-key":  TokenFor("claude"),
+				"User-Agent": "claude-cli/2.1.322 (external, cli)",
+			},
+		},
+		{
+			name: "plain client",
+			head: map[string]string{
+				"x-api-key":  Token,
+				"User-Agent": "Anthropic/JS 0.50.0",
+			},
+		},
+		{
+			// Remote magpie receiving a forwarded Grok Build session: the
+			// local magpie sniffs this stream for its ledger and fills
+			// message_start itself if its own caller is Grok Build.
+			name: "remote magpie",
+			head: map[string]string{
+				"x-api-key":       Token,
+				"User-Agent":      "magpie/0.1.3700",
+				grokSessionHeader: "grok-sess-1",
+				AgentHeader:       "grok",
+			},
+		},
+	}
+	cases := []struct {
+		name            string
+		proto           provider.Protocol
+		reply           string
+		deltaHasInput   bool
+		in, read, write int
+	}{
+		{
+			name:  "chat 100pct cached",
+			proto: provider.Chat,
+			reply: `data: {"id":"c1","model":"m1","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"}}]}` + "\n\n" +
+				`data: {"id":"c1","model":"m1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n" +
+				`data: {"id":"c1","model":"m1","choices":[],"usage":{"prompt_tokens":42000,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":40000,"cache_write_tokens":2000}}}` + "\n\n" +
+				"data: [DONE]\n\n",
+			deltaHasInput: true, in: 0, read: grokRead, write: grokWrite,
+		},
+		{
+			name:  "chat partial cached",
+			proto: provider.Chat,
+			reply: `data: {"id":"c1","model":"m1","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"}}]}` + "\n\n" +
+				`data: {"id":"c1","model":"m1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n" +
+				`data: {"id":"c1","model":"m1","choices":[],"usage":{"prompt_tokens":42037,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":40000,"cache_write_tokens":2000}}}` + "\n\n" +
+				"data: [DONE]\n\n",
+			deltaHasInput: true, in: grokIn, read: grokRead, write: grokWrite,
+		},
+		{
+			name:  "responses 100pct cached",
+			proto: provider.Responses,
+			reply: "event: response.created\n" + `data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress","model":"m1","output":[]}}` + "\n\n" +
+				"event: response.output_text.delta\n" + `data: {"type":"response.output_text.delta","item_id":"m","output_index":0,"content_index":0,"delta":"ok"}` + "\n\n" +
+				"event: response.completed\n" + `data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","model":"m1","output":[{"type":"message","id":"m","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":40000,"input_tokens_details":{"cached_tokens":40000},"output_tokens":7}}}` + "\n\n",
+			deltaHasInput: true, in: 0, read: grokRead,
+		},
+		{
+			name:  "messages relayed zero input",
+			proto: provider.Anthropic,
+			reply: "event: message_start\n" + `data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"m1","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}}` + "\n\n" +
+				"event: content_block_start\n" + `data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
+				"event: content_block_delta\n" + `data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}` + "\n\n" +
+				"event: content_block_stop\n" + `data: {"type":"content_block_stop","index":0}` + "\n\n" +
+				"event: message_delta\n" + `data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":0,"cache_creation_input_tokens":2000,"cache_read_input_tokens":40000,"output_tokens":7}}` + "\n\n" +
+				"event: message_stop\n" + `data: {"type":"message_stop"}` + "\n\n",
+			deltaHasInput: true, in: 0, read: grokRead, write: grokWrite,
+		},
+		{
+			name:  "messages relayed delta omits input",
+			proto: provider.Anthropic,
+			reply: "event: message_start\n" + `data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"m1","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}}` + "\n\n" +
+				"event: content_block_start\n" + `data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
+				"event: content_block_delta\n" + `data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}` + "\n\n" +
+				"event: content_block_stop\n" + `data: {"type":"content_block_stop","index":0}` + "\n\n" +
+				"event: message_delta\n" + `data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"cache_read_input_tokens":40000,"output_tokens":7}}` + "\n\n" +
+				"event: message_stop\n" + `data: {"type":"message_stop"}` + "\n\n",
+			deltaHasInput: false, in: 0, read: grokRead, write: 0,
+		},
+	}
+	for _, cl := range clients {
+		for _, c := range cases {
+			t.Run(cl.name+"/"+c.name, func(t *testing.T) {
+				setup(t, c.proto, &fake{reply: c.reply})
+				code, body := postWith(t, "/v1/messages", request, cl.head)
+				if code != 200 {
+					t.Fatalf("status %d: %s", code, body)
+				}
+				start, end := startAndEnd(t, body)
+				wantCounts(t, "message_start", start, 0, 0, 0, 0)
+				if c.deltaHasInput {
+					wantCounts(t, "message_delta", end, c.in, c.read, c.write, grokOut)
+				} else if end["input_tokens"] != nil || end["cache_read_input_tokens"] != float64(c.read) || end["output_tokens"] != float64(grokOut) {
+					t.Errorf("message_delta usage = %v, want omitted input_tokens, read %d, output %d", end, c.read, grokOut)
+				}
+				wantBooked(t, c.in, c.read, c.write, grokOut)
+			})
+		}
 	}
 }
